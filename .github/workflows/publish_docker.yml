@@ -1,0 +1,98 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+#
+# Build the router Docker image and publish it to GitHub Container Registry.
+#
+# Triggers:
+#   - push to main / pull_request: build the image as a validation gate. The
+#     image is built but NOT pushed (push: false), so a broken Dockerfile fails
+#     CI before it can ship.
+#   - push a tag matching `router-v*` (e.g. `router-v0.1.0`): build AND publish
+#     to ghcr.io/<owner>/router, tagged with the semver from the tag plus
+#     `latest`. Mirrors the publish_npm.yml tag convention.
+#
+# Image name is owner-portable via `github.repository_owner`, so it publishes to
+# ghcr.io/kapdon/router on a fork and ghcr.io/workweave/router upstream without
+# edits.
+#
+# The Dockerfile pulls embedder models from HuggingFace via an optional
+# `hf_token` build secret (`--mount=type=secret,id=hf_token,required=false`).
+# Provide an HF_TOKEN actions secret to authenticate and avoid public rate
+# limits; the build still works without it for the public Jina/Qwen repos.
+name: Publish Docker image
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "router-v*"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    name: Build and publish image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push to GHCR on tag builds
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/router
+      # True only on `router-v*` tag pushes — gates registry login + push so
+      # branch/PR runs stay build-only (validation, no credentials needed).
+      IS_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/router-v') }}
+    steps:
+      # Third-party actions pinned to commit SHAs: this job has packages:write
+      # and pushes to GHCR, so a retargeted floating tag could ship a malicious
+      # image. Bump SHAs deliberately.
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      # Only authenticate when we intend to push. Branch/PR validation builds
+      # never touch the registry.
+      - name: Log in to GHCR
+        if: env.IS_RELEASE == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive image tags and labels
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.IMAGE }}
+          # router-v0.1.0 -> 0.1.0. `latest` only on release tags.
+          tags: |
+            type=match,pattern=router-v(.*),group=1
+            type=raw,value=latest,enable=${{ env.IS_RELEASE == 'true' }}
+            type=ref,event=branch
+            type=ref,event=pr
+
+      - name: Build and push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          # Single-arch amd64: the Dockerfile supports arm64 via TARGETARCH, but
+          # multi-arch needs QEMU and roughly doubles build time. Add
+          # linux/arm64 here if a multi-arch image is later required.
+          platforms: linux/amd64
+          push: ${{ env.IS_RELEASE == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # VERSION is baked into the runtime image via `ARG VERSION` in the
+          # Dockerfile. `meta.outputs.version` is the resolved primary tag
+          # (the semver on a release, the branch/PR ref otherwise).
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+          # Optional HF auth, consumed by the Dockerfile's
+          # `--mount=type=secret,id=hf_token,required=false`.
+          secrets: |
+            hf_token=${{ secrets.HF_TOKEN }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

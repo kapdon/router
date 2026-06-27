@@ -81,6 +81,11 @@ services:
     restart: "no"
 
   server:
+    # Published image (GHCR). `docker compose up` pulls it; `docker compose up
+    # --build` rebuilds from `build:` below and re-tags this name locally, so
+    # the local dev flow is unchanged. Override the tag/registry with
+    # ROUTER_IMAGE, e.g. ROUTER_IMAGE=ghcr.io/workweave/router:0.1.0.
+    image: ${ROUTER_IMAGE:-ghcr.io/kapdon/router:latest}
     build:
       context: .
     depends_on:
